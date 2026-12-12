@@ -1,7 +1,7 @@
 //! Rendering. The transcript is wrapped by hand so scroll offsets are exact and
 //! the view never jitters while a reply streams in.
 
-use crate::app::{App, ToolLog, ToolStatus, HELP};
+use crate::app::{App, LiveBlock, ToolLog, ToolStatus, HELP};
 use crate::context::fmt_tokens;
 use crate::types::Message;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -145,19 +145,21 @@ fn chat_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             );
         }
         out.push(role_header("assistant", ASSISTANT));
-        if !app.live_pre.trim().is_empty() {
-            push_wrapped(&mut out, app.live_pre.trim_end(), Style::default().fg(TEXT), w);
+        for b in &app.live_blocks {
+            match b {
+                LiveBlock::Text(t) => {
+                    push_wrapped(&mut out, t.trim_end(), Style::default().fg(TEXT), w);
+                }
+                LiveBlock::Tool(t) => push_tool_log(&mut out, t, app.show_tools, w),
+            }
         }
         if app.live.trim().is_empty() {
-            if app.busy && app.tool_log.is_empty() && app.live_pre.trim().is_empty() {
+            if app.busy && app.live_blocks.is_empty() {
                 let glyph = spinner(app.tick);
                 out.push(Line::styled(format!("{glyph} thinking…"), Style::default().fg(DIM)));
             }
         } else {
             push_wrapped(&mut out, app.live.trim_end(), Style::default().fg(TEXT), w);
-        }
-        for t in &app.tool_log {
-            push_tool_log(&mut out, t, app.show_tools, w);
         }
     }
 

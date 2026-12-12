@@ -1,0 +1,173 @@
+diff --git a/src/app.rs b/src/app.rs
+index 37750d7..57013ff 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -143,6 +143,14 @@ pub struct ToolLog {
+     pub output: String,
+ }
+ 
++/// One piece of the in-flight assistant turn, kept in arrival order so text and
++/// tool calls interleave on screen exactly as the model produced them.
++#[derive(Debug, Clone)]
++pub enum LiveBlock {
++    Text(String),
++    Tool(ToolLog),
++}
++
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum ToolStatus {
+     Running,
+@@ -199,9 +207,8 @@ pub struct App {
+     pub history: Vec<Message>,
+     pub notes: Vec<String>,
+     pub live: String,
+-    pub live_pre: String,
++    pub live_blocks: Vec<LiveBlock>,
+     pub live_thinking: String,
+-    pub tool_log: Vec<ToolLog>,
+ 
+     pub input: Input,
+     pub busy: bool,
+@@ -253,9 +260,8 @@ impl App {
+             history: init.history,
+             notes: Vec::new(),
+             live: String::new(),
+-            live_pre: String::new(),
++            live_blocks: Vec::new(),
+             live_thinking: String::new(),
+-            tool_log: Vec::new(),
+             input: Input::default(),
+             busy: false,
+             cancel: Arc::new(AtomicBool::new(false)),
+@@ -486,9 +492,9 @@ impl App {
+ 
+     fn begin_turn(&mut self) {
+         self.live.clear();
+-        self.live_pre.clear();
++        self.live_blocks.clear();
+         self.live_thinking.clear();
+-        self.tool_log.clear();
++        self.live_blocks.clear();
+         self.auto_scroll = true;
+         self.scroll = 0;
+         self.busy = true;
+@@ -515,7 +521,7 @@ impl App {
+                     self.notes.clear();
+                     self.live.clear();
+                     self.live_thinking.clear();
+-                    self.tool_log.clear();
++                    self.live_blocks.clear();
+                     self.scroll = 0;
+                     self.dirty = true;
+                 }
+@@ -678,26 +684,33 @@ impl App {
+                 self.live_thinking.push_str(&s);
+             }
+             AgentEvent::ToolCall { name, args } => {
+-                // Keep the commentary that preceded the call visible above the
+-                // tool block, without adding a duplicate message to history.
+-                self.live_pre.push_str(&std::mem::take(&mut self.live));
+-                self.tool_log.push(ToolLog {
++                // Freeze the text streamed so far as its own block, so the tool
++                // call lands after it instead of being pushed below later text.
++                let text = std::mem::take(&mut self.live);
++                if !text.trim().is_empty() {
++                    self.live_blocks.push(LiveBlock::Text(text));
++                }
++                self.live_blocks.push(LiveBlock::Tool(ToolLog {
+                     name,
+                     args,
+                     status: ToolStatus::Running,
+                     output: String::new(),
+-                });
++                }));
+             }
+             AgentEvent::ToolDone { name, ok, output } => {
+-                if let Some(entry) = self
+-                    .tool_log
+-                    .iter_mut()
+-                    .rev()
+-                    .find(|t| t.name == name && t.status == ToolStatus::Running)
+-                {
++                let found = self.live_blocks.iter_mut().rev().find_map(|b| match b {
++                    LiveBlock::Tool(t) if t.name == name && t.status == ToolStatus::Running => {
++                        Some(t)
++                    }
++                    _ => None,
++                });
++                if let Some(entry) = found {
+                     entry.status = if ok { ToolStatus::Ok } else { ToolStatus::Failed };
+                     entry.output = output;
+                 }
++                if self.auto_scroll {
++                    self.scroll = 0;
++                }
+             }
+             AgentEvent::Trimmed {
+                 removed,
+@@ -779,9 +792,9 @@ impl App {
+     fn finish(&mut self, prompt: u64, eval: u64) {
+         self.busy = false;
+         self.live.clear();
+-        self.live_pre.clear();
++        self.live_blocks.clear();
+         self.live_thinking.clear();
+-        self.tool_log.clear();
++        self.live_blocks.clear();
+         self.started = None;
+         self.cancel.store(false, Ordering::Relaxed);
+         if prompt > 0 || eval > 0 {
+@@ -796,9 +809,9 @@ impl App {
+         self.history.clear();
+         self.notes.clear();
+         self.live.clear();
+-        self.live_pre.clear();
++        self.live_blocks.clear();
+         self.live_thinking.clear();
+-        self.tool_log.clear();
++        self.live_blocks.clear();
+         self.system_prompt = self.base_system.clone();
+         self.session_path = None;
+         self.scroll = 0;
+diff --git a/src/ui.rs b/src/ui.rs
+index f1732d9..555eeba 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -1,7 +1,7 @@
+ //! Rendering. The transcript is wrapped by hand so scroll offsets are exact and
+ //! the view never jitters while a reply streams in.
+ 
+-use crate::app::{App, ToolLog, ToolStatus, HELP};
++use crate::app::{App, LiveBlock, ToolLog, ToolStatus, HELP};
+ use crate::context::fmt_tokens;
+ use crate::types::Message;
+ use ratatui::layout::{Constraint, Layout, Rect};
+@@ -145,20 +145,22 @@ fn chat_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+             );
+         }
+         out.push(role_header("assistant", ASSISTANT));
+-        if !app.live_pre.trim().is_empty() {
+-            push_wrapped(&mut out, app.live_pre.trim_end(), Style::default().fg(TEXT), w);
++        for b in &app.live_blocks {
++            match b {
++                LiveBlock::Text(t) => {
++                    push_wrapped(&mut out, t.trim_end(), Style::default().fg(TEXT), w);
++                }
++                LiveBlock::Tool(t) => push_tool_log(&mut out, t, app.show_tools, w),
++            }
+         }
+         if app.live.trim().is_empty() {
+-            if app.busy && app.tool_log.is_empty() && app.live_pre.trim().is_empty() {
++            if app.busy && app.live_blocks.is_empty() {
+                 let glyph = spinner(app.tick);
+                 out.push(Line::styled(format!("{glyph} thinking…"), Style::default().fg(DIM)));
+             }
+         } else {
+             push_wrapped(&mut out, app.live.trim_end(), Style::default().fg(TEXT), w);
+         }
+-        for t in &app.tool_log {
+-            push_tool_log(&mut out, t, app.show_tools, w);
+-        }
+     }
+ 
+     for note in &app.notes {

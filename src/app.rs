@@ -143,6 +143,14 @@ pub struct ToolLog {
     pub output: String,
 }
 
+/// One piece of the in-flight assistant turn, kept in arrival order so text and
+/// tool calls interleave on screen exactly as the model produced them.
+#[derive(Debug, Clone)]
+pub enum LiveBlock {
+    Text(String),
+    Tool(ToolLog),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolStatus {
     Running,
@@ -199,9 +207,8 @@ pub struct App {
     pub history: Vec<Message>,
     pub notes: Vec<String>,
     pub live: String,
-    pub live_pre: String,
+    pub live_blocks: Vec<LiveBlock>,
     pub live_thinking: String,
-    pub tool_log: Vec<ToolLog>,
 
     pub input: Input,
     pub busy: bool,
@@ -253,9 +260,8 @@ impl App {
             history: init.history,
             notes: Vec::new(),
             live: String::new(),
-            live_pre: String::new(),
+            live_blocks: Vec::new(),
             live_thinking: String::new(),
-            tool_log: Vec::new(),
             input: Input::default(),
             busy: false,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -486,9 +492,9 @@ impl App {
 
     fn begin_turn(&mut self) {
         self.live.clear();
-        self.live_pre.clear();
+        self.live_blocks.clear();
         self.live_thinking.clear();
-        self.tool_log.clear();
+        self.live_blocks.clear();
         self.auto_scroll = true;
         self.scroll = 0;
         self.busy = true;
@@ -515,7 +521,7 @@ impl App {
                     self.notes.clear();
                     self.live.clear();
                     self.live_thinking.clear();
-                    self.tool_log.clear();
+                    self.live_blocks.clear();
                     self.scroll = 0;
                     self.dirty = true;
                 }
@@ -678,25 +684,32 @@ impl App {
                 self.live_thinking.push_str(&s);
             }
             AgentEvent::ToolCall { name, args } => {
-                // Keep the commentary that preceded the call visible above the
-                // tool block, without adding a duplicate message to history.
-                self.live_pre.push_str(&std::mem::take(&mut self.live));
-                self.tool_log.push(ToolLog {
+                // Freeze the text streamed so far as its own block, so the tool
+                // call lands after it instead of being pushed below later text.
+                let text = std::mem::take(&mut self.live);
+                if !text.trim().is_empty() {
+                    self.live_blocks.push(LiveBlock::Text(text));
+                }
+                self.live_blocks.push(LiveBlock::Tool(ToolLog {
                     name,
                     args,
                     status: ToolStatus::Running,
                     output: String::new(),
-                });
+                }));
             }
             AgentEvent::ToolDone { name, ok, output } => {
-                if let Some(entry) = self
-                    .tool_log
-                    .iter_mut()
-                    .rev()
-                    .find(|t| t.name == name && t.status == ToolStatus::Running)
-                {
+                let found = self.live_blocks.iter_mut().rev().find_map(|b| match b {
+                    LiveBlock::Tool(t) if t.name == name && t.status == ToolStatus::Running => {
+                        Some(t)
+                    }
+                    _ => None,
+                });
+                if let Some(entry) = found {
                     entry.status = if ok { ToolStatus::Ok } else { ToolStatus::Failed };
                     entry.output = output;
+                }
+                if self.auto_scroll {
+                    self.scroll = 0;
                 }
             }
             AgentEvent::Trimmed {
@@ -779,9 +792,9 @@ impl App {
     fn finish(&mut self, prompt: u64, eval: u64) {
         self.busy = false;
         self.live.clear();
-        self.live_pre.clear();
+        self.live_blocks.clear();
         self.live_thinking.clear();
-        self.tool_log.clear();
+        self.live_blocks.clear();
         self.started = None;
         self.cancel.store(false, Ordering::Relaxed);
         if prompt > 0 || eval > 0 {
@@ -796,9 +809,9 @@ impl App {
         self.history.clear();
         self.notes.clear();
         self.live.clear();
-        self.live_pre.clear();
+        self.live_blocks.clear();
         self.live_thinking.clear();
-        self.tool_log.clear();
+        self.live_blocks.clear();
         self.system_prompt = self.base_system.clone();
         self.session_path = None;
         self.scroll = 0;
